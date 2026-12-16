@@ -1,7 +1,10 @@
 package dev.kai.app
 
 import com.google.common.truth.Truth.assertThat
+import dev.kai.app.data.BackupParseResult
 import dev.kai.app.data.KaiAuditEvent
+import dev.kai.app.data.KaiBackupCodec
+import dev.kai.app.data.KaiBackupRoute
 import dev.kai.app.data.KaiIntegrity
 import dev.kai.app.data.KaiNote
 import dev.kai.app.data.NoteAcceptanceStatus
@@ -82,5 +85,60 @@ class KaiPersistenceAndAuditTest {
         val allowed = KaiIntegrity.validateExport(listOf(safeNote), emptyList())
         assertThat(allowed.allowed).isTrue()
         assertThat(allowed.sanitizedPayload).contains("Normal user preference")
+    }
+
+    @Test
+    fun backupCodecRoundTripsEscapedFieldsAndRejectsCorruptionOrSecrets() {
+        val note = KaiNote(
+            id = "note-1",
+            title = "Pipe | Title",
+            content = "Line 1\nLine 2 | 100%",
+            source = NoteSource.USER_STATEMENT,
+            owner = "user",
+            scope = NoteScope.GLOBAL,
+            explicitFromUser = true,
+            confidenceBasis = "direct",
+            acceptanceStatus = NoteAcceptanceStatus.ACCEPTED,
+            acceptedBy = "user",
+            createdAtMs = 100L,
+            updatedAtMs = 200L,
+            expiresAtMs = null,
+            contentHash = KaiIntegrity.sha256Hex("Pipe | Title\nLine 1\nLine 2 | 100%")
+        )
+        val route = KaiBackupRoute(
+            id = "r1",
+            providerName = "Local",
+            modelId = "gemma",
+            routeClass = "CONVERSATION",
+            accessMethod = "LOCAL_INFERENCE",
+            billingState = "ZERO_ADDITIONAL_COST",
+            termsState = "ALLOWED",
+            dataDestination = "On-device",
+            dataRetentionSummary = "Session",
+            capabilitiesTested = true,
+            quotaHealth = "HEALTHY",
+            verifiedAtEpochMs = 10L,
+            expiresAtEpochMs = 20L,
+            enabled = true
+        )
+
+        val serialized = KaiBackupCodec.serialize(listOf(note), listOf(route))
+        assertThat(serialized.allowed).isTrue()
+        val parsed = KaiBackupCodec.parse(serialized.sanitizedPayload!!)
+        assertThat(parsed).isInstanceOf(BackupParseResult.Valid::class.java)
+        val valid = parsed as BackupParseResult.Valid
+        assertThat(valid.bundle.notes).containsExactly(note)
+        assertThat(valid.bundle.routes).containsExactly(route)
+
+        // Tamper one character -> checksum must reject
+        val corrupted = serialized.sanitizedPayload.replace("Line 2", "Line 9")
+        assertThat(KaiBackupCodec.parse(corrupted)).isInstanceOf(BackupParseResult.Invalid::class.java)
+
+        // Unredacted secret -> serialize must block
+        val secretNote = note.copy(
+            content = "token=gho_1234567890abcdef",
+            contentHash = KaiIntegrity.sha256Hex("Pipe | Title\ntoken=gho_1234567890abcdef")
+        )
+        assertThat(KaiBackupCodec.serialize(listOf(secretNote), emptyList()).allowed).isFalse()
     }
 }

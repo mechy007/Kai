@@ -397,6 +397,86 @@ class KaiSqliteOpenHelper(
         }
     }
 
+    fun exportBackup(): ExportValidationResult {
+        val notes = listActiveNotes()
+        val routes = listProviderRoutes().map {
+            KaiBackupRoute(
+                id = it.id,
+                providerName = it.providerName,
+                modelId = it.modelId,
+                routeClass = it.routeClass.name,
+                accessMethod = it.accessMethod.name,
+                billingState = it.billingState.name,
+                termsState = it.termsState.name,
+                dataDestination = it.dataDestination,
+                dataRetentionSummary = it.dataRetentionSummary,
+                capabilitiesTested = it.capabilitiesTested,
+                quotaHealth = it.quotaHealth.name,
+                verifiedAtEpochMs = it.verifiedAtEpochMs,
+                expiresAtEpochMs = it.expiresAtEpochMs,
+                enabled = it.enabled
+            )
+        }
+        return KaiBackupCodec.serialize(notes, routes)
+    }
+
+    fun restoreBackup(rawBackup: String): BackupParseResult {
+        val parsed = KaiBackupCodec.parse(rawBackup)
+        if (parsed !is BackupParseResult.Valid) return parsed
+
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            parsed.bundle.notes.forEach { note ->
+                val values = ContentValues().apply {
+                    put("id", note.id)
+                    put("title", note.title)
+                    put("content", note.content)
+                    put("source", note.source.name)
+                    put("owner", note.owner)
+                    put("scope", note.scope.name)
+                    put("explicit_from_user", if (note.explicitFromUser) 1 else 0)
+                    put("confidence_basis", note.confidenceBasis)
+                    put("acceptance_status", note.acceptanceStatus.name)
+                    put("accepted_by", note.acceptedBy)
+                    put("created_at_ms", note.createdAtMs)
+                    put("updated_at_ms", note.updatedAtMs)
+                    put("content_hash", note.contentHash)
+                    put("deleted", 0)
+                }
+                db.insertWithOnConflict("kai_note", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            parsed.bundle.routes.forEach { route ->
+                val values = ContentValues().apply {
+                    put("id", route.id)
+                    put("provider_name", route.providerName)
+                    put("model_id", route.modelId)
+                    put("route_class", route.routeClass)
+                    put("access_method", route.accessMethod)
+                    put("billing_state", route.billingState)
+                    put("terms_state", route.termsState)
+                    put("data_destination", route.dataDestination)
+                    put("data_retention_summary", route.dataRetentionSummary)
+                    put("capabilities_tested", if (route.capabilitiesTested) 1 else 0)
+                    put("quota_health", route.quotaHealth)
+                    put("verified_at_ms", route.verifiedAtEpochMs)
+                    put("expires_at_ms", route.expiresAtEpochMs)
+                    put("enabled", if (route.enabled) 1 else 0)
+                }
+                db.insertWithOnConflict("kai_model_capability", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            appendAuditEventInTx(
+                db,
+                "backup_restored",
+                "{\"notes\":${parsed.bundle.notes.size},\"routes\":${parsed.bundle.routes.size}}"
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return parsed
+    }
+
     fun seedDefaultDisclosureRoutesIfEmpty() {
         if (listProviderRoutes().isNotEmpty()) return
         val now = System.currentTimeMillis()
