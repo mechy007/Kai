@@ -67,6 +67,7 @@ fun KaiHomeScreen(
     routes: List<ProviderRouteRecord>,
     integrityValid: Boolean,
     exportPreviewText: String?,
+    backupStatusText: String?,
     overlayPermissionGranted: Boolean,
     overlayActive: Boolean,
     onRequestOverlayPermission: () -> Unit,
@@ -81,6 +82,8 @@ fun KaiHomeScreen(
     onAcceptNote: (String, NoteAcceptanceStatus) -> Unit,
     onDeleteNote: (String) -> Unit,
     onGenerateExportPreview: () -> Unit,
+    onGenerateBackup: () -> Unit,
+    onRestoreBackup: (String) -> Unit,
     onToggleRouteEnabled: (ProviderRouteRecord, Boolean) -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -169,6 +172,9 @@ fun KaiHomeScreen(
                 else -> ProvidersPrivacyTab(
                     routes = routes,
                     integrityValid = integrityValid,
+                    backupStatusText = backupStatusText,
+                    onGenerateBackup = onGenerateBackup,
+                    onRestoreBackup = onRestoreBackup,
                     onToggleRouteEnabled = onToggleRouteEnabled,
                     modifier = Modifier.weight(1f)
                 )
@@ -402,17 +408,21 @@ private fun NotesTab(
 private fun ProvidersPrivacyTab(
     routes: List<ProviderRouteRecord>,
     integrityValid: Boolean,
+    backupStatusText: String?,
+    onGenerateBackup: () -> Unit,
+    onRestoreBackup: (String) -> Unit,
     onToggleRouteEnabled: (ProviderRouteRecord, Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val now = System.currentTimeMillis()
+    var restoreInput by remember { mutableStateOf("") }
     LazyColumn(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF172033)),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("S5-lite Database & Audit Integrity", color = Color.White, style = MaterialTheme.typography.titleSmall)
                     Text(
                         text = if (integrityValid) "PASS: SQLite integrity + SHA-256 audit hash chain verified" else "ALERT: Integrity or hash-chain check failed",
@@ -420,10 +430,33 @@ private fun ProvidersPrivacyTab(
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(
-                        text = "Free-only policy fails closed: no silent paid substitution or unverified endpoints.",
+                        text = "Free-only policy fails closed: no silent paid substitution or unverified endpoints. Backups exclude credentials & action replay.",
                         color = Color(0xFF9FB3C8),
                         style = MaterialTheme.typography.labelSmall
                     )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onGenerateBackup) {
+                            Text("Generate Backup")
+                        }
+                        OutlinedButton(
+                            onClick = { if (restoreInput.isNotBlank()) onRestoreBackup(restoreInput) }
+                        ) {
+                            Text("Restore Backup")
+                        }
+                    }
+                    OutlinedTextField(
+                        value = restoreInput,
+                        onValueChange = { restoreInput = it },
+                        label = { Text("Paste KAI_BACKUP_V1 payload to restore") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (backupStatusText != null) {
+                        Text(
+                            text = backupStatusText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFB0E0E6)
+                        )
+                    }
                 }
             }
         }

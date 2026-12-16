@@ -1,11 +1,15 @@
 package dev.kai.app
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -13,6 +17,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.kai.app.avatar.DefaultAvatarController
 import dev.kai.app.avatar.PresentationMode
+import dev.kai.app.data.BackupParseResult
 import dev.kai.app.data.KaiIntegrity
 import dev.kai.app.data.KaiNote
 import dev.kai.app.data.KaiSqliteOpenHelper
@@ -23,6 +28,7 @@ import dev.kai.app.runtime.KaiRuntimeAvatarBridge
 import dev.kai.app.runtime.TaskPhase
 import dev.kai.app.ui.home.KaiHomeScreen
 import dev.kai.app.ui.overlay.FloatingOverlayHost
+import dev.kai.app.voice.AndroidVoiceBridge
 import dev.kai.app.voice.VoiceSessionController
 import dev.kai.app.voice.VoiceState
 
@@ -36,6 +42,7 @@ class MainActivity : ComponentActivity() {
     private val runtimeBridge = KaiRuntimeAvatarBridge(avatarController)
     private val voiceController = VoiceSessionController(avatarController)
 
+    private lateinit var voiceBridge: AndroidVoiceBridge
     private lateinit var dbHelper: KaiSqliteOpenHelper
     private lateinit var overlayHost: FloatingOverlayHost
 
@@ -45,10 +52,22 @@ class MainActivity : ComponentActivity() {
     private var routesState by mutableStateOf<List<ProviderRouteRecord>>(emptyList())
     private var integrityValid by mutableStateOf(true)
     private var exportPreviewText by mutableStateOf<String?>(null)
+    private var backupStatusText by mutableStateOf<String?>(null)
+
+    private val requestMicLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            voiceBridge.startListening(micPermissionGranted = true)
+        } else {
+            voiceController.onMicTap(micPermissionGranted = false)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        voiceBridge = AndroidVoiceBridge(applicationContext, voiceController, avatarController)
         dbHelper = KaiSqliteOpenHelper(applicationContext).apply {
             seedDefaultDisclosureRoutesIfEmpty()
         }
@@ -88,12 +107,13 @@ class MainActivity : ComponentActivity() {
                     routes = routesState,
                     integrityValid = integrityValid,
                     exportPreviewText = exportPreviewText,
+                    backupStatusText = backupStatusText,
                     overlayPermissionGranted = overlayPermissionGranted,
                     overlayActive = overlayActive,
                     onRequestOverlayPermission = { openOverlaySettings() },
                     onToggleOverlay = { toggleFloatingOverlay() },
                     onStopAll = {
-                        voiceController.stop("user_stop")
+                        voiceBridge.stopAll("user_stop")
                         runtimeBridge.transitionTo(TaskPhase.CANCELLED, "Stopped by user")
                     },
                     onSelectPhase = { phase, evidence ->
@@ -103,7 +123,7 @@ class MainActivity : ComponentActivity() {
                         avatarController.setMouthOpen(openAmount)
                     },
                     onTapToTalk = {
-                        handleTapToTalkPreview()
+                        handleTapToTalk()
                     },
                     onEditDraftTranscript = { edited ->
                         voiceController.updateDraftTranscript(edited)
@@ -114,7 +134,7 @@ class MainActivity : ComponentActivity() {
                                 TaskPhase.PARTIAL_RESULT,
                                 "No eligible free model configured yet (fail-closed)"
                             )
-                            voiceController.stop("no_model_configured")
+                            voiceBridge.stopAll("no_model_configured")
                         }
                     },
                     onAddUserNote = { title, content ->
@@ -146,6 +166,25 @@ class MainActivity : ComponentActivity() {
                             "Blocked: ${validation.blockedReason}"
                         }
                     },
+                    onGenerateBackup = {
+                        val backup = dbHelper.exportBackup()
+                        backupStatusText = if (backup.allowed) {
+                            backup.sanitizedPayload
+                        } else {
+                            "Blocked: ${backup.blockedReason}"
+                        }
+                    },
+                    onRestoreBackup = { rawBackup ->
+                        when (val res = dbHelper.restoreBackup(rawBackup)) {
+                            is BackupParseResult.Valid -> {
+                                backupStatusText = "Restored ${res.bundle.notes.size} notes and ${res.bundle.routes.size} routes"
+                                reloadPersistence()
+                            }
+                            is BackupParseResult.Invalid -> {
+                                backupStatusText = "Restore rejected: ${res.reason}"
+                            }
+                        }
+                    },
                     onToggleRouteEnabled = { route, enabled ->
                         dbHelper.upsertProviderRoute(route.copy(enabled = enabled))
                         reloadPersistence()
@@ -155,15 +194,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleTapToTalkPreview() {
-        if (voiceController.snapshot.value.state == VoiceState.LISTENING) {
-            voiceController.stop("user_cancelled_listen")
+    private fun handleTapToTalk() {
+        val currentState = voiceController.snapshot.value.state
+        if (currentState == VoiceState.LISTENING || currentState == VoiceState.INITIALISING) {
+            voiceBridge.stopAll("user_cancelled_listen")
             return
         }
-        val turnId = voiceController.onMicTap(micPermissionGranted = true) ?: return
-        voiceController.onEngineReady(turnId)
-        voiceController.onAudioCaptured(turnId)
-        voiceController.onTranscriptReady(turnId, "Hello Kai (edit before sending)")
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            requestMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        voiceBridge.startListening(micPermissionGranted = true)
     }
 
     private fun reloadPersistence() {
@@ -181,7 +226,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        voiceController.close()
+        voiceBridge.release()
         overlayHost.hide()
         avatarController.release()
         dbHelper.close()

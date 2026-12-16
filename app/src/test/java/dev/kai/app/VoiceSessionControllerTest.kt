@@ -2,6 +2,7 @@ package dev.kai.app
 
 import com.google.common.truth.Truth.assertThat
 import dev.kai.app.avatar.DefaultAvatarController
+import dev.kai.app.voice.PcmEnvelopeCalculator
 import dev.kai.app.voice.RiskTier
 import dev.kai.app.voice.VoiceSessionController
 import dev.kai.app.voice.VoiceState
@@ -50,5 +51,21 @@ class VoiceSessionControllerTest {
         assertThat(voice.isVoiceOnlyApprovalAllowed(RiskTier.R1_LOCAL_REVERSIBLE)).isTrue()
         assertThat(voice.isVoiceOnlyApprovalAllowed(RiskTier.R2_WORKSPACE_OR_PRIVILEGED)).isFalse()
         assertThat(voice.isVoiceOnlyApprovalAllowed(RiskTier.R3_OUTWARD_OR_FINANCIAL)).isFalse()
+    }
+
+    @Test
+    fun pcmEnvelopeCalculatesBoundedMouthApertureFromActualAudio() {
+        val silence = ByteArray(64)
+        assertThat(PcmEnvelopeCalculator.rmsMouthAperture(silence)).isEqualTo(0f)
+
+        // Loud 16-bit little-endian samples (+16000 / -16000)
+        val loud = ByteArray(4) { 0 }
+        loud[0] = (16000 and 0xFF).toByte()
+        loud[1] = ((16000 shr 8) and 0xFF).toByte()
+        loud[2] = (-16000 and 0xFF).toByte()
+        loud[3] = ((-16000 shr 8) and 0xFF).toByte()
+        val aperture = PcmEnvelopeCalculator.rmsMouthAperture(loud)
+        assertThat(aperture).isGreaterThan(0.5f)
+        assertThat(aperture).isAtMost(1.0f)
     }
 }
