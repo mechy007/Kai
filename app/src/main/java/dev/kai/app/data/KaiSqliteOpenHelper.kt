@@ -138,7 +138,7 @@ class KaiSqliteOpenHelper(
         }
     }
 
-    private fun appendAuditEventInTx(
+    internal fun appendAuditEventInTx(
         db: SQLiteDatabase,
         eventType: String,
         rawPayloadJson: String

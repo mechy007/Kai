@@ -33,12 +33,25 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import dev.kai.app.bridge.AgyBridgeHttpClient
+import dev.kai.app.bridge.BridgeResult
+import dev.kai.app.bridge.BridgeResult.Err
+import dev.kai.app.bridge.BridgeResult.Ok
+import dev.kai.app.bridge.BridgeAttentionAnswerRequest
+import dev.kai.app.bridge.BridgeAttentionSafety
+import dev.kai.app.bridge.BridgeChat
+import dev.kai.app.bridge.BridgeItem
+import dev.kai.app.t1.BridgeHealthResponse
+import dev.kai.app.t1.BridgeStatusResponse
+import dev.kai.app.data.T1SqliteStore
+import dev.kai.app.t1.BridgeConfig
 import dev.kai.app.avatar.AvatarState
 import dev.kai.app.avatar.RuntimeDiagnostics
 import dev.kai.app.data.KaiNote
@@ -52,6 +65,9 @@ import dev.kai.app.runtime.TaskPhase
 import dev.kai.app.ui.character.StaticFallbackCharacter
 import dev.kai.app.voice.VoiceSessionSnapshot
 import dev.kai.app.voice.VoiceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Full-screen T0 companion home shell for Kai (Blueprint §13.2, §14.2, §16.1).
@@ -68,6 +84,7 @@ fun KaiHomeScreen(
     integrityValid: Boolean,
     exportPreviewText: String?,
     backupStatusText: String?,
+    tasks: List<dev.kai.app.data.T1SqliteStore.TaskRow>,
     overlayPermissionGranted: Boolean,
     overlayActive: Boolean,
     onRequestOverlayPermission: () -> Unit,
@@ -78,6 +95,10 @@ fun KaiHomeScreen(
     onTapToTalk: () -> Unit,
     onEditDraftTranscript: (String) -> Unit,
     onConfirmSendTranscript: () -> Unit,
+    onSubmitPrompt: (String) -> Unit,
+    onPauseTask: (String) -> Unit,
+    onCancelTask: (String) -> Unit,
+    onLoadTaskReport: (String) -> String,
     onAddUserNote: (String, String) -> Unit,
     onAcceptNote: (String, NoteAcceptanceStatus) -> Unit,
     onDeleteNote: (String) -> Unit,
@@ -87,7 +108,7 @@ fun KaiHomeScreen(
     onToggleRouteEnabled: (ProviderRouteRecord, Boolean) -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Home", "Notes (${notes.size})", "Providers & Privacy")
+    val tabs = listOf("Home", "Notes (${notes.size})", "Tasks & Bridge", "Providers & Privacy")
 
     Scaffold(
         containerColor = Color(0xFF0D1321)
@@ -167,6 +188,15 @@ fun KaiHomeScreen(
                     onAcceptNote = onAcceptNote,
                     onDeleteNote = onDeleteNote,
                     onGenerateExportPreview = onGenerateExportPreview,
+                    modifier = Modifier.weight(1f)
+                )
+                2 -> TasksBridgeTab(
+                    tasks = tasks,
+                    onConfirmSendTranscript = onConfirmSendTranscript,
+                    onSubmitPrompt = onSubmitPrompt,
+                    onPauseTask = onPauseTask,
+                    onCancelTask = onCancelTask,
+                    onLoadTaskReport = onLoadTaskReport,
                     modifier = Modifier.weight(1f)
                 )
                 else -> ProvidersPrivacyTab(
@@ -488,5 +518,351 @@ private fun ProvidersPrivacyTab(
             }
         }
         item { Spacer(modifier = Modifier.height(8.dp)) }
+    }
+}
+
+private data class AttentionFeedEntry(
+    val agent: String,
+    val chatId: String,
+    val item: BridgeItem
+)
+
+/**
+ * Tasks & Bridge tab (§1.1–1.3, §2.6).
+ *
+ * Top: localhost `agy_ide_bridge` panel (host/port + masked CSRF token, health/status probe,
+ * attention feed with safety verdict + approve/deny).
+ * Bottom: T1 task panel (prompt composer, task list with pause/cancel, ReportSchemaV2 viewer).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TasksBridgeTab(
+    tasks: List<T1SqliteStore.TaskRow>,
+    onConfirmSendTranscript: () -> Unit,
+    onSubmitPrompt: (String) -> Unit,
+    onPauseTask: (String) -> Unit,
+    onCancelTask: (String) -> Unit,
+    onLoadTaskReport: (String) -> String,
+    modifier: Modifier = Modifier
+) {
+    val scope = rememberCoroutineScope()
+
+    // ------------------------------------------------------------------
+    // Bridge panel state
+    // ------------------------------------------------------------------
+    var bridgeHost by remember { mutableStateOf("127.0.0.1") }
+    var bridgePort by remember { mutableStateOf("1234") }
+    var bridgeToken by remember { mutableStateOf("") }
+    var bridgeError by remember { mutableStateOf<String?>(null) }
+    var healthResult by remember { mutableStateOf<String?>(null) }
+    var statusResult by remember { mutableStateOf<String?>(null) }
+    var attentionEntries by remember { mutableStateOf<List<AttentionFeedEntry>>(emptyList()) }
+    var attentionError by remember { mutableStateOf<String?>(null) }
+
+    val configValid = bridgeHost.matches(Regex("^(127\\.0\\.0\\.1|::1|localhost)$"))
+        && bridgePort.toIntOrNull() != null
+        && bridgeToken.matches(Regex("[0-9a-z]{12}"))
+
+    // Rebuild the client whenever host/port/token change (kept in memory only).
+    val bridgeClient = remember(bridgeHost, bridgePort, bridgeToken) {
+        if (!configValid) {
+            bridgeError = null
+            null
+        } else {
+            try {
+                bridgeError = null
+                AgyBridgeHttpClient(
+                    BridgeConfig(
+                        host = bridgeHost,
+                        port = bridgePort.toInt(),
+                        csrfToken = bridgeToken
+                    )
+                )
+            } catch (e: Exception) {
+                bridgeError = e.message
+                null
+            }
+        }
+    }
+
+    fun probeHealth() {
+        bridgeError = null
+        healthResult = null
+        val client = bridgeClient ?: return
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { client.health() }
+            healthResult = when (result) {
+                is Ok<BridgeHealthResponse> -> {
+                    val v = result.value
+                    "health OK: status=${v.status} version=${v.version ?: "n/a"} ts=${v.timestamp}"
+                }
+                is Err -> {
+                    "health ERR: http=${result.statusCode} code=${result.errorCode} msg=${result.errorMessage}"
+                }
+                else -> "health unknown result"
+            }
+        }
+    }
+
+    fun probeStatus() {
+        bridgeError = null
+        statusResult = null
+        val client = bridgeClient ?: return
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { client.status() }
+            statusResult = when (result) {
+                is Ok<BridgeStatusResponse> -> {
+                    val v = result.value
+                    "status OK: ${v.status} uptime=${v.uptime}s hubActive=${v.hubActive} " +
+                        "version=${v.version ?: "n/a"}"
+                }
+                is Err -> {
+                    "status ERR: http=${result.statusCode} code=${result.errorCode} msg=${result.errorMessage}"
+                }
+                else -> "status unknown result"
+            }
+        }
+    }
+
+    fun probeAttention() {
+        bridgeError = null
+        attentionError = null
+        attentionEntries = emptyList()
+        val client = bridgeClient ?: return
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { client.attention() }
+            when (result) {
+                is Ok<List<BridgeChat>> -> {
+                    attentionEntries = result.value.flatMap { chat ->
+                        chat.waiting.map { item ->
+                            AttentionFeedEntry(agent = chat.agent, chatId = chat.id, item = item)
+                        }
+                    }
+                }
+                is Err -> {
+                    attentionError = "attention ERR: http=${result.statusCode} " +
+                        "code=${result.errorCode} msg=${result.errorMessage}"
+                }
+                else -> { /* no-op */ }
+            }
+        }
+    }
+
+    fun answerItem(entry: AttentionFeedEntry, approve: Boolean) {
+        val client = bridgeClient ?: return
+        scope.launch {
+            val req = BridgeAttentionAnswerRequest(
+                agent = entry.agent.ifBlank { "kai" },
+                chatId = entry.chatId,
+                itemId = entry.item.id,
+                action = if (approve) "approve" else "deny"
+            )
+            val result = withContext(Dispatchers.IO) { client.answerAttention(req) }
+            when (result) {
+                is Ok<Unit> -> {
+                    probeAttention()
+                }
+                is Err -> {
+                    attentionError = "answer ERR: http=${result.statusCode} " +
+                        "code=${result.errorCode} msg=${result.errorMessage}"
+                }
+                else -> { /* no-op */ }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // T1 task panel state
+    // ------------------------------------------------------------------
+    var promptInput by remember { mutableStateOf("") }
+    var expandedReportTaskId by remember { mutableStateOf<String?>(null) }
+    var expandedReportText by remember { mutableStateOf<String?>(null) }
+
+    fun submitPromptFromComposer() {
+        val p = promptInput.trim()
+        if (p.isNotBlank()) {
+            promptInput = ""
+            onSubmitPrompt(p)
+        }
+    }
+
+    Column(
+        modifier = modifier.fillMaxSize().padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Tasks & Bridge",
+            style = MaterialTheme.typography.titleMedium,
+            color = Color.White
+        )
+
+        // ============ Bridge panel ============
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF172033)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("agy_ide_bridge (localhost)", color = Color.White, style = MaterialTheme.typography.titleSmall)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = bridgeHost,
+                        onValueChange = { bridgeHost = it },
+                        label = { Text("Host") },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = bridgePort,
+                        onValueChange = { bridgePort = it },
+                        label = { Text("Port") },
+                        modifier = Modifier.weight(0.3f),
+                        singleLine = true
+                    )
+                }
+                OutlinedTextField(
+                    value = bridgeToken,
+                    onValueChange = { bridgeToken = it },
+                    label = { Text("CSRF token (12 chars, in-memory only)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                if (!configValid) {
+                    Text(
+                        text = "Enter valid loopback host, numeric port, and 12-char [0-9a-z] token.",
+                        color = Color(0xFFFFB74D), style = MaterialTheme.typography.labelSmall
+                    )
+                }
+                bridgeError?.let { err ->
+                    Text(text = "Config error: $err", color = Color(0xFFFF5252), style = MaterialTheme.typography.labelSmall)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(onClick = ::probeHealth) { Text("Health") }
+                    Button(onClick = ::probeStatus) { Text("Status") }
+                    Button(onClick = ::probeAttention) { Text("Attention") }
+                }
+                healthResult?.let { Text(text = it, color = Color(0xFF69F0AE), style = MaterialTheme.typography.labelSmall) }
+                statusResult?.let { Text(text = it, color = Color(0xFF69F0AE), style = MaterialTheme.typography.labelSmall) }
+                attentionError?.let { Text(text = it, color = Color(0xFFFF5252), style = MaterialTheme.typography.labelSmall) }
+
+                Text("Attention feed", color = Color.White, style = MaterialTheme.typography.titleSmall)
+                if (attentionEntries.isEmpty() && attentionError == null && bridgeClient != null) {
+                    Text(text = "No attention items.", color = Color(0xFF9FB3C8), style = MaterialTheme.typography.labelSmall)
+                }
+                attentionEntries.forEach { entry ->
+                    val item = entry.item
+                    val verdict = BridgeAttentionSafety.evaluate(item)
+                    val displayText = item.full?.takeIf { it.isNotBlank() } ?: item.text ?: ""
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF0F1729)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(text = "${entry.agent}:${item.id.take(8)} · ${item.kind}", color = Color.White, style = MaterialTheme.typography.labelSmall)
+                                Text(text = verdict.riskTier.name, color = if (verdict.approved) Color(0xFF69F0AE) else Color(0xFFFF5252), style = MaterialTheme.typography.labelSmall)
+                            }
+                            Text(text = displayText.take(200), color = Color(0xFFD0DCEB), style = MaterialTheme.typography.bodySmall)
+                            Text(text = "evaluated: ${verdict.evaluatedText.take(80)}", color = Color(0xFF9FB3C8), style = MaterialTheme.typography.labelSmall)
+                            Text(text = verdict.reason, color = Color(0xFFB0E0E6), style = MaterialTheme.typography.labelSmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Button(
+                                    onClick = { answerItem(entry, approve = true) },
+                                    enabled = verdict.approved,
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
+                                ) { Text("Approve") }
+                                Button(
+                                    onClick = { answerItem(entry, approve = false) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828))
+                                ) { Text("Deny") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ============ T1 task panel ============
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF172033)),
+            modifier = Modifier.fillMaxWidth().weight(1f)
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("T1 tasks", color = Color.White, style = MaterialTheme.typography.titleSmall)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = promptInput,
+                        onValueChange = { promptInput = it },
+                        label = { Text("Prompt composer") },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    Button(onClick = ::submitPromptFromComposer) {
+                        Text("Create task")
+                    }
+                }
+                Button(onClick = onConfirmSendTranscript) {
+                    Text("Send voice transcript")
+                }
+                if (tasks.isEmpty()) {
+                    Text(text = "No T1 tasks.", color = Color(0xFF9FB3C8), style = MaterialTheme.typography.labelSmall)
+                } else {
+                    LazyColumn(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(tasks, key = { it.taskId }) { task ->
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = Color(0xFF0F1729)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(text = task.taskId.take(12), color = Color.White, style = MaterialTheme.typography.labelSmall)
+                                        Text(text = "v${task.version}", color = Color(0xFFB0E0E6), style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    Text(text = "state=${task.state} unresolved=${task.unresolvedActions} planRev=${task.currentPlanRevision}", color = Color(0xFFD0DCEB), style = MaterialTheme.typography.bodySmall)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Button(
+                                            onClick = {
+                                                onPauseTask(task.taskId)
+                                                if (expandedReportTaskId == task.taskId) {
+                                                    expandedReportText = onLoadTaskReport(task.taskId)
+                                                }
+                                            },
+                                            enabled = task.state in listOf("PLANNING", "RUNNING", "VERIFYING")
+                                        ) { Text("Pause") }
+                                        Button(
+                                            onClick = {
+                                                onCancelTask(task.taskId)
+                                                if (expandedReportTaskId == task.taskId) {
+                                                    expandedReportText = onLoadTaskReport(task.taskId)
+                                                }
+                                            },
+                                            enabled = task.state in listOf("DRAFT", "PLANNING", "RUNNING", "VERIFYING", "PAUSED")
+                                        ) { Text("Cancel") }
+                                    }
+                                    if (expandedReportTaskId == task.taskId && expandedReportText != null) {
+                                        Text(
+                                            text = expandedReportText!!,
+                                            color = Color(0xFF9FB3C8),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                    OutlinedButton(onClick = {
+                                        if (expandedReportTaskId == task.taskId) {
+                                            expandedReportTaskId = null
+                                            expandedReportText = null
+                                        } else {
+                                            expandedReportTaskId = task.taskId
+                                            expandedReportText = onLoadTaskReport(task.taskId)
+                                        }
+                                    }) {
+                                        Text(if (expandedReportTaskId == task.taskId) "Hide report" else "ReportSchemaV2")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
