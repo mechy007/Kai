@@ -17,6 +17,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.kai.app.avatar.DefaultAvatarController
 import dev.kai.app.avatar.PresentationMode
+import dev.kai.app.ui.character.AvatarRenderSurfaceHost
 import dev.kai.app.data.BackupParseResult
 import dev.kai.app.data.KaiIntegrity
 import dev.kai.app.data.KaiNote
@@ -51,6 +52,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var t1Store: T1SqliteStore
     private lateinit var t1Coordinator: T1RuntimeCoordinator
     private lateinit var overlayHost: FloatingOverlayHost
+    private lateinit var avatarRenderSurfaceHost: AvatarRenderSurfaceHost
 
     private var overlayPermissionGranted by mutableStateOf(false)
     private var overlayActive by mutableStateOf(false)
@@ -90,6 +92,7 @@ class MainActivity : ComponentActivity() {
         overlayHost = FloatingOverlayHost(
             context = this,
             avatarController = avatarController,
+            avatarRenderSurfaceHost = avatarRenderSurfaceHost,
             onExpandToHome = {
                 overlayActive = false
                 avatarController.attachPresentationHost(PresentationMode.FULL_SCREEN)
@@ -103,6 +106,7 @@ class MainActivity : ComponentActivity() {
                 avatarController.attachPresentationHost(PresentationMode.FULL_SCREEN)
             }
         )
+        avatarRenderSurfaceHost = AvatarRenderSurfaceHost.create(avatarController)
 
         refreshOverlayState()
 
@@ -115,7 +119,7 @@ class MainActivity : ComponentActivity() {
                     avatarState = avatarState,
                     runtimeSnapshot = runtimeSnapshot,
                     voiceSnapshot = voiceSnapshot,
-                    diagnostics = avatarController.getRuntimeDiagnostics(),
+                    avatarRenderSurfaceHost = avatarRenderSurfaceHost,
                     notes = notesState,
                     routes = routesState,
                     integrityValid = integrityValid,

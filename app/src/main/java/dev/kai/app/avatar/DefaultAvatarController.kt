@@ -42,7 +42,7 @@ class DefaultAvatarController(
             }
         )
     )
-    val state: StateFlow<AvatarState> = _state.asStateFlow()
+    override val state: StateFlow<AvatarState> = _state.asStateFlow()
 
     private var activeModeHost: PresentationMode = PresentationMode.FULL_SCREEN
     private var lastFallbackReason: String? =
@@ -184,7 +184,7 @@ class DefaultAvatarController(
         }
     }
 
-    fun triggerLowMemoryFallback(reason: String) {
+    override fun triggerLowMemoryFallback(reason: String) {
         lastFallbackReason = reason
         _state.update {
             it.copy(

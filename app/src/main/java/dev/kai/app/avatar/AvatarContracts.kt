@@ -1,5 +1,7 @@
 package dev.kai.app.avatar
 
+import kotlinx.coroutines.flow.StateFlow
+
 /**
  * Presentation modes sharing one [AvatarState.sessionId] and animation authority.
  */
@@ -128,6 +130,10 @@ data class AvatarState(
  * Implementations clamp values, arbitrate priorities, and never hold task or model authority.
  */
 interface AvatarController {
+
+    /** Current avatar state observable by UI hosts. */
+    val state: StateFlow<AvatarState>
+
     fun setState(state: AvatarLifecycleState, reason: String)
     fun setEmotion(emotion: AvatarEmotion, intensity: Float, durationMs: Long = 0L)
     fun playMotion(name: String, loopPolicy: LoopPolicy, priority: Int): MotionResult
@@ -145,4 +151,7 @@ interface AvatarController {
     fun release()
     fun getSupportedCapabilities(): ModelCapabilityManifest
     fun getRuntimeDiagnostics(): RuntimeDiagnostics
+
+    /** Deterministic fallback trigger for critical resource pressure. */
+    fun triggerLowMemoryFallback(reason: String)
 }

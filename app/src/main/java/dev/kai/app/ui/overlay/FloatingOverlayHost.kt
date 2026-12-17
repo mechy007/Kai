@@ -46,9 +46,10 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
-import dev.kai.app.avatar.DefaultAvatarController
+import dev.kai.app.avatar.AvatarController
 import dev.kai.app.avatar.PresentationMode
-import dev.kai.app.ui.character.StaticFallbackCharacter
+import dev.kai.app.ui.character.AvatarRenderSurface
+import dev.kai.app.ui.character.AvatarRenderSurfaceHost
 import kotlin.math.roundToInt
 
 /**
@@ -57,7 +58,8 @@ import kotlin.math.roundToInt
  */
 class FloatingOverlayHost(
     context: Context,
-    private val avatarController: DefaultAvatarController,
+    private val avatarController: AvatarController,
+    private val avatarRenderSurfaceHost: AvatarRenderSurfaceHost,
     private val onExpandToHome: () -> Unit,
     private val onHideOverlay: () -> Unit
 ) : SavedStateRegistryOwner, OnBackPressedDispatcherOwner {
@@ -88,7 +90,7 @@ class FloatingOverlayHost(
             return false
         }
         if (overlayRoot != null) {
-            avatarController.attachPresentationHost(PresentationMode.FLOATING_OVERLAY)
+            avatarRenderSurfaceHost.attach(PresentationMode.FLOATING_OVERLAY, null)
             return true
         }
 
@@ -183,8 +185,10 @@ class FloatingOverlayHost(
                                             }
                                         }
                                     }
-                                    StaticFallbackCharacter(
-                                        avatarState = state,
+                                    AvatarRenderSurface(
+                                        host = avatarRenderSurfaceHost,
+                                        mode = PresentationMode.FLOATING_OVERLAY,
+                                        state = state,
                                         compact = true,
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -211,7 +215,7 @@ class FloatingOverlayHost(
         overlayRoot = container
         layoutParams = params
         lifecycleRegistry.currentState = Lifecycle.State.RESUMED
-        avatarController.attachPresentationHost(PresentationMode.FLOATING_OVERLAY)
+        avatarRenderSurfaceHost.attach(PresentationMode.FLOATING_OVERLAY, container)
         return true
     }
 
@@ -229,6 +233,6 @@ class FloatingOverlayHost(
         overlayRoot = null
         layoutParams = null
         lifecycleRegistry.currentState = Lifecycle.State.CREATED
-        avatarController.detachPresentationHost(PresentationMode.FLOATING_OVERLAY)
+        avatarRenderSurfaceHost.detach(PresentationMode.FLOATING_OVERLAY)
     }
 }

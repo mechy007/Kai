@@ -53,7 +53,7 @@ import dev.kai.app.t1.BridgeStatusResponse
 import dev.kai.app.data.T1SqliteStore
 import dev.kai.app.t1.BridgeConfig
 import dev.kai.app.avatar.AvatarState
-import dev.kai.app.avatar.RuntimeDiagnostics
+import dev.kai.app.avatar.PresentationMode
 import dev.kai.app.data.KaiNote
 import dev.kai.app.data.NoteAcceptanceStatus
 import dev.kai.app.policy.FreeOnlyProviderPolicy
@@ -62,7 +62,8 @@ import dev.kai.app.runtime.EvidenceGrade
 import dev.kai.app.runtime.EvidenceRecord
 import dev.kai.app.runtime.KaiRuntimeSnapshot
 import dev.kai.app.runtime.TaskPhase
-import dev.kai.app.ui.character.StaticFallbackCharacter
+import dev.kai.app.ui.character.AvatarRenderSurface
+import dev.kai.app.ui.character.AvatarRenderSurfaceHost
 import dev.kai.app.voice.VoiceSessionSnapshot
 import dev.kai.app.voice.VoiceState
 import kotlinx.coroutines.Dispatchers
@@ -78,7 +79,7 @@ fun KaiHomeScreen(
     avatarState: AvatarState,
     runtimeSnapshot: KaiRuntimeSnapshot,
     voiceSnapshot: VoiceSessionSnapshot,
-    diagnostics: RuntimeDiagnostics,
+    avatarRenderSurfaceHost: AvatarRenderSurfaceHost,
     notes: List<KaiNote>,
     routes: List<ProviderRouteRecord>,
     integrityValid: Boolean,
@@ -169,7 +170,7 @@ fun KaiHomeScreen(
                     avatarState = avatarState,
                     runtimeSnapshot = runtimeSnapshot,
                     voiceSnapshot = voiceSnapshot,
-                    diagnostics = diagnostics,
+                    avatarRenderSurfaceHost = avatarRenderSurfaceHost,
                     overlayPermissionGranted = overlayPermissionGranted,
                     overlayActive = overlayActive,
                     onRequestOverlayPermission = onRequestOverlayPermission,
@@ -219,7 +220,7 @@ private fun HomeStageTab(
     avatarState: AvatarState,
     runtimeSnapshot: KaiRuntimeSnapshot,
     voiceSnapshot: VoiceSessionSnapshot,
-    diagnostics: RuntimeDiagnostics,
+    avatarRenderSurfaceHost: AvatarRenderSurfaceHost,
     overlayPermissionGranted: Boolean,
     overlayActive: Boolean,
     onRequestOverlayPermission: () -> Unit,
@@ -231,6 +232,7 @@ private fun HomeStageTab(
     onConfirmSendTranscript: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val hostDiagnostics = avatarRenderSurfaceHost.diagnostics()
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Box(
             modifier = Modifier
@@ -239,8 +241,10 @@ private fun HomeStageTab(
                 .background(Color(0x331F2C47), RoundedCornerShape(24.dp))
                 .padding(8.dp)
         ) {
-            StaticFallbackCharacter(
-                avatarState = avatarState,
+            AvatarRenderSurface(
+                host = avatarRenderSurfaceHost,
+                mode = PresentationMode.FULL_SCREEN,
+                state = avatarState,
                 compact = false,
                 modifier = Modifier.fillMaxSize()
             )
@@ -258,7 +262,7 @@ private fun HomeStageTab(
                     color = Color.White
                 )
                 Text(
-                    text = "Renderer: ${diagnostics.rendererName} · Hosts: ${diagnostics.activeHosts} · ${diagnostics.lastFallbackReason ?: "Active"}",
+                    text = "Renderer: ${hostDiagnostics.rendererName} · Hosts: ${hostDiagnostics.activeHosts} · ${hostDiagnostics.lastFallbackReason ?: "Active"}",
                     style = MaterialTheme.typography.labelSmall,
                     color = Color(0xFF9FB3C8)
                 )
